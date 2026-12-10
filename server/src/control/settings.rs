@@ -8,9 +8,9 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use crate::store::{
-    CommitPromptLocale, CommitSettings, DesktopSettings, ExternalApiSettings, PortSettings,
-    ProxySettings, ProxySettingsInput, StatisticsStorage, StatisticsStorageScope, TabSettings,
-    TokenPricingSettings,
+    AuxInferenceSettings, CommitPromptLocale, CommitSettings, DesktopSettings,
+    ExternalApiSettings, PortSettings, ProxySettings, ProxySettingsInput, StatisticsStorage,
+    StatisticsStorageScope, TabSettings, TokenPricingSettings,
 };
 
 use super::{ControlService, ObservabilitySettings};
@@ -159,6 +159,25 @@ pub async fn update_pricing_settings(
     Json(settings): Json<TokenPricingSettings>,
 ) -> Result<Json<TokenPricingSettings>> {
     Ok(Json(service.set_pricing_settings(settings).await?))
+}
+
+#[derive(Serialize)]
+pub struct AuxSettingsView {
+    pub settings: AuxInferenceSettings,
+    pub official_models: Vec<String>,
+    pub supports_cursor: bool,
+}
+
+pub async fn get_aux(State(service): State<ControlService>) -> Result<Json<AuxSettingsView>> {
+    Ok(Json(service.aux_settings_view().await?))
+}
+
+pub async fn update_aux(
+    State(service): State<ControlService>,
+    Json(settings): Json<AuxInferenceSettings>,
+) -> Result<Json<AuxSettingsView>> {
+    service.set_aux_settings(settings).await?;
+    get_aux(State(service)).await
 }
 
 fn requested_commit_locale(headers: &HeaderMap) -> CommitPromptLocale {

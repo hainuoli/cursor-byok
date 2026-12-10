@@ -1,0 +1,152 @@
+@use "../../styles/typography" as type;
+
+.page {
+  display: grid;
+  gap: 16px;
+}
+
+.tabPanel {
+  display: grid;
+  gap: 16px;
+  padding-top: 8px;
+}
+
+.cardBody {
+  display: grid;
+  gap: 14px;
+  padding: 16px;
+}
+
+.row {
+  min-width: 0;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 20px;
+}
+
+.description {
+  min-width: 0;
+  flex: 1;
+  display: grid;
+  gap: 5px;
+
+  small {
+    color: var(--vscode-descriptionForeground);
+    font-size: type.$font-size-xs;
+  }
+}
+
+.value {
+  min-width: 0;
+  max-width: 48%;
+  color: var(--vscode-descriptionForeground);
+  text-align: right;
+  overflow-wrap: anywhere;
+  font-size: type.$font-size-sm;
+}
+
+.editor {
+  min-width: 0;
+  width: min(360px, 52%);
+  display: grid;
+  gap: 10px;
+}
+
+.control {
+  width: 100%;
+}
+
+.modelControl {
+  width: 100%;
+}
+
+.hint {
+  display: block;
+  margin-top: 6px;
+  color: var(--vscode-descriptionForeground);
+  font-size: type.$font-size-xs;
+}
+
+.textButton {
+  padding: 4px;
+  color: var(--vscode-textLink-foreground);
+  background: transparent;
+  border: 0;
+  font-size: type.$font-size-xs;
+
+  &:hover { color: var(--vscode-textLink-activeForeground); }
+  &:disabled { opacity: .5; }
+}
+
+.actionGroup {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.itemsHeader {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 0 4px;
+}
+
+.itemsLead {
+  margin: 0;
+  color: var(--vscode-descriptionForeground);
+  font-size: type.$font-size-sm;
+}
+
+.itemsHeaderAction {
+  flex-shrink: 0;
+}
+
+.privacyList {
+  display: grid;
+  gap: 16px;
+  padding-top: 8px;
+}
+
+.privacyBody {
+  margin: 0;
+  padding: 16px;
+  display: grid;
+  gap: 14px;
+}
+
+.privacyRow {
+  display: grid;
+  gap: 6px;
+
+  dt {
+    font-weight: 600;
+    font-size: type.$font-size-sm;
+  }
+
+  dd {
+    margin: 0;
+    color: var(--vscode-descriptionForeground);
+    font-size: type.$font-size-sm;
+    line-height: 1.45;
+  }
+}
+
+@media (max-width: 760px) {
+  .row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .value,
+  .editor {
+    width: 100%;
+    max-width: none;
+    text-align: left;
+  }
+
+  .itemsHeader {
+    flex-direction: column;
+  }
+}

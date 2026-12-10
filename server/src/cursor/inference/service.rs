@@ -22,11 +22,15 @@ use crate::{
     },
     model::{ModelConfig, ModelInvocation, ModelType, Usage},
     provider::{ModelEvent, Provider},
-    store::Store,
+    store::{AuxInferenceSettings, Store},
     Error, Result,
 };
 
-use super::project;
+use super::{
+    aux_policy::{self, AuxCapability, AuxTarget},
+    official_bridge,
+    project::{self, project_with_model},
+};
 
 /// Cursor's subagent model policies; `none` leaves model selection to the client.
 const SUBAGENT_FORCE_POLICY_NONE: &str = "none";
@@ -414,6 +418,10 @@ async fn serve(context: ServeContext, mut input: mpsc::Receiver<pb::RunInference
     let configured_context_window = model.as_ref().and_then(|model| model.context_window_tokens);
     let mut run_context_window = configured_context_window;
     let models = store.models().await.unwrap_or_default();
+    let official_ok =
+        !crate::local_app::request_uses_local_cursor_token(&headers);
+    let mut aux = store.aux_settings().await.unwrap_or_default();
+    let mut run_is_summarize_action = false;
     while let Some(message) = input.recv().await {
         use pb::run_inference_client_message::Message;
         match message.message {
@@ -430,6 +438,8 @@ async fn serve(context: ServeContext, mut input: mpsc::Receiver<pb::RunInference
                         "inference_context_window_unknown"
                     );
                 }
+                run_is_summarize_action = request.is_summarize_action.unwrap_or(false);
+                aux = store.aux_settings().await.unwrap_or_default();
                 let byok_hashes = models
                     .iter()
                     .map(|model| model.model_hash.clone())
@@ -437,7 +447,15 @@ async fn serve(context: ServeContext, mut input: mpsc::Receiver<pb::RunInference
                 let official = catalog
                     .get_or_fetch(token, &headers, &proxy, &byok_hashes)
                     .await;
-                let ready = run_ready(&request, model.as_ref(), &models, &model_id, &official);
+                let aux_ready = aux_run_ready_fields(&aux, &store, &model_id, official_ok).await;
+                let ready = run_ready(
+                    &request,
+                    model.as_ref(),
+                    &models,
+                    &model_id,
+                    &official,
+                    aux_ready,
+                );
                 emit(
                     &output,
                     pb::run_inference_server_message::Message::RunReady(ready),
@@ -445,7 +463,7 @@ async fn serve(context: ServeContext, mut input: mpsc::Receiver<pb::RunInference
             }
             Some(Message::InvokeModel(invoke)) => {
                 let id = invoke.invocation_id.clone();
-                let Some(request) = invoke.request else {
+                let Some(stream_request) = invoke.request else {
                     invocation_error(&output, id, "RunInference model request is missing");
                     continue;
                 };
@@ -457,32 +475,135 @@ async fn serve(context: ServeContext, mut input: mpsc::Receiver<pb::RunInference
                     );
                     continue;
                 }
-                let request =
-                    match project::project(&request, &model_id, run_context_window, &models) {
+                let purpose = effective_purpose(invoke.purpose, run_is_summarize_action);
+                if purpose == pb::RunInferenceInvocationPurpose::Unspecified {
+                    let request = match project::project(
+                        &stream_request,
+                        &model_id,
+                        run_context_window,
+                        &models,
+                    ) {
                         Ok(request) => request,
                         Err(error) => {
                             invocation_error(&output, id, &error.to_string());
                             continue;
                         }
                     };
-                let context_window_tokens = request.model.context_window_tokens;
-                let cancellation = CancellationToken::new();
-                invocations.lock().insert(id.clone(), cancellation.clone());
-                tasks.spawn(serve_invocation(
-                    provider.clone(),
-                    output.clone(),
-                    invocations.clone(),
-                    cancellation,
-                    ModelInvocation {
-                        call_id: id,
-                        run_id: run_id.clone(),
-                        conversation_id: conversation_id.clone(),
-                        provider_call_index,
-                        request,
-                    },
-                    context_window_tokens,
-                ));
-                provider_call_index += 1;
+                    let context_window_tokens = request.model.context_window_tokens;
+                    let cancellation = CancellationToken::new();
+                    invocations.lock().insert(id.clone(), cancellation.clone());
+                    tasks.spawn(serve_invocation(
+                        provider.clone(),
+                        output.clone(),
+                        invocations.clone(),
+                        cancellation,
+                        ModelInvocation {
+                            call_id: id,
+                            run_id: run_id.clone(),
+                            conversation_id: conversation_id.clone(),
+                            provider_call_index,
+                            request,
+                        },
+                        context_window_tokens,
+                    ));
+                    provider_call_index += 1;
+                    continue;
+                }
+                let Some(capability) = capability_for_purpose(purpose) else {
+                    invocation_error(&output, id, "unsupported RunInference invocation purpose");
+                    continue;
+                };
+                let (target, degrade_reason) =
+                    aux_policy::resolve(&aux, capability, &store, official_ok).await;
+                if let Some(reason) = degrade_reason {
+                    tracing::warn!(%reason, capability = ?capability, "aux inference policy degraded");
+                }
+                match target {
+                    AuxTarget::Skip => {
+                        invocation_skip(&output, id);
+                    }
+                    AuxTarget::Main => {
+                        let request = match project::project(
+                            &stream_request,
+                            &model_id,
+                            run_context_window,
+                            &models,
+                        ) {
+                            Ok(request) => request,
+                            Err(error) => {
+                                invocation_error(&output, id, &error.to_string());
+                                continue;
+                            }
+                        };
+                        let context_window_tokens = request.model.context_window_tokens;
+                        let cancellation = CancellationToken::new();
+                        invocations.lock().insert(id.clone(), cancellation.clone());
+                        tasks.spawn(serve_invocation(
+                            provider.clone(),
+                            output.clone(),
+                            invocations.clone(),
+                            cancellation,
+                            ModelInvocation {
+                                call_id: id,
+                                run_id: run_id.clone(),
+                                conversation_id: conversation_id.clone(),
+                                provider_call_index,
+                                request,
+                            },
+                            context_window_tokens,
+                        ));
+                        provider_call_index += 1;
+                    }
+                    AuxTarget::Byok {
+                        model_hash,
+                        context_window_tokens,
+                    } => {
+                        let request = match project_with_model(
+                            &stream_request,
+                            model_hash.as_str(),
+                            context_window_tokens,
+                            &models,
+                        ) {
+                            Ok(request) => request,
+                            Err(error) => {
+                                invocation_error(&output, id, &error.to_string());
+                                continue;
+                            }
+                        };
+                        let context_window_tokens = request.model.context_window_tokens;
+                        let cancellation = CancellationToken::new();
+                        invocations.lock().insert(id.clone(), cancellation.clone());
+                        tasks.spawn(serve_invocation(
+                            provider.clone(),
+                            output.clone(),
+                            invocations.clone(),
+                            cancellation,
+                            ModelInvocation {
+                                call_id: id,
+                                run_id: run_id.clone(),
+                                conversation_id: conversation_id.clone(),
+                                provider_call_index,
+                                request,
+                            },
+                            context_window_tokens,
+                        ));
+                        provider_call_index += 1;
+                    }
+                    AuxTarget::Cursor(slug) => {
+                        let cancellation = CancellationToken::new();
+                        invocations.lock().insert(id.clone(), cancellation.clone());
+                        tasks.spawn(serve_official_invocation(
+                            proxy.clone(),
+                            output.clone(),
+                            invocations.clone(),
+                            cancellation,
+                            id,
+                            stream_request,
+                            slug,
+                            headers.clone(),
+                        ));
+                    }
+                }
             }
             Some(Message::CancelInvocation(cancel)) => {
                 if let Some(token) = invocations.lock().remove(&cancel.invocation_id) {
@@ -506,13 +627,19 @@ async fn serve(context: ServeContext, mut input: mpsc::Receiver<pb::RunInference
                     pb::run_inference_server_message::Message::SubagentModelsResolved(resolved),
                 );
             }
+            Some(Message::ClientHeartbeat(_)) => {
+                // Accepted via `accepts_client_heartbeat`; ignored while the
+                // SSE stream supplies idle heartbeats.
+            }
             Some(
-                Message::ClientHeartbeat(_)
-                | Message::AgentEvent(_)
+                Message::AgentEvent(_)
                 | Message::RunRequestLog(_)
                 | Message::ClientFirstCallTimings(_),
-            )
-            | None => {}
+            ) => {
+                // TODO(aux-rpc): AgentEvent / RunRequestLog / ClientFirstCallTimings
+                // 暂不做，留待其他 worktree 处理。
+            }
+            None => {}
         }
     }
     if !finished {
@@ -550,19 +677,7 @@ fn is_byok_owned_slug(models: &[subagent_models::ByokModel], slug: &str) -> bool
 }
 
 fn capture_request_headers(headers: &HeaderMap) -> HeaderMap {
-    static CONNECT_PROTOCOL_VERSION: axum::http::HeaderName =
-        axum::http::HeaderName::from_static("connect-protocol-version");
-    let mut captured = HeaderMap::new();
-    if let Some(value) = headers.get(header::AUTHORIZATION) {
-        captured.insert(header::AUTHORIZATION, value.clone());
-    }
-    if let Some(value) = headers.get(header::COOKIE) {
-        captured.insert(header::COOKIE, value.clone());
-    }
-    if let Some(value) = headers.get(&CONNECT_PROTOCOL_VERSION) {
-        captured.insert(CONNECT_PROTOCOL_VERSION.clone(), value.clone());
-    }
-    captured
+    official_bridge::capture_bridge_headers(headers)
 }
 
 fn local_feature_flags() -> HashMap<String, pb::RunInferenceFlagValue> {
@@ -597,12 +712,130 @@ fn local_feature_flags() -> HashMap<String, pb::RunInferenceFlagValue> {
     flags
 }
 
+struct AuxRunReadyFields {
+    summarization: Option<pb::RunInferenceSummarizationConfig>,
+    thinking_notes: Option<pb::RunInferenceThinkingNotesConfig>,
+    prompt_cache_refill: Option<pb::RunInferencePromptCacheRefillConfig>,
+    supports_self_summary: bool,
+}
+
+async fn aux_run_ready_fields(
+    aux: &AuxInferenceSettings,
+    store: &Store,
+    main_model_id: &str,
+    official_ok: bool,
+) -> AuxRunReadyFields {
+    let (summarization_target, _) =
+        aux_policy::resolve(aux, AuxCapability::Summarization, store, official_ok).await;
+    let (thinking_target, _) =
+        aux_policy::resolve(aux, AuxCapability::ThinkingNote, store, official_ok).await;
+    let (refill_target, _) =
+        aux_policy::resolve(aux, AuxCapability::PromptCacheRefill, store, official_ok).await;
+    let supports_self_summary =
+        matches!(summarization_target, AuxTarget::Main | AuxTarget::Cursor(_));
+    AuxRunReadyFields {
+        summarization: summarization_config(&summarization_target, main_model_id),
+        thinking_notes: thinking_notes_config(&thinking_target, main_model_id),
+        prompt_cache_refill: prompt_cache_refill_config(&refill_target),
+        supports_self_summary,
+    }
+}
+
+fn summarization_config(
+    target: &AuxTarget,
+    main_model_id: &str,
+) -> Option<pb::RunInferenceSummarizationConfig> {
+    if matches!(target, AuxTarget::Skip) {
+        return None;
+    }
+    Some(pb::RunInferenceSummarizationConfig {
+        model: inference_model_for_target(target, main_model_id),
+        is_fallback_to_main_model: true,
+        max_prompt_chars: 100_000,
+        background: None,
+    })
+}
+
+fn thinking_notes_config(
+    target: &AuxTarget,
+    main_model_id: &str,
+) -> Option<pb::RunInferenceThinkingNotesConfig> {
+    if matches!(target, AuxTarget::Skip) {
+        return None;
+    }
+    Some(pb::RunInferenceThinkingNotesConfig {
+        model: inference_model_for_target(target, main_model_id),
+    })
+}
+
+fn prompt_cache_refill_config(
+    target: &AuxTarget,
+) -> Option<pb::RunInferencePromptCacheRefillConfig> {
+    if matches!(target, AuxTarget::Skip) {
+        return None;
+    }
+    Some(pb::RunInferencePromptCacheRefillConfig {
+        idle_threshold_ms: 600_000,
+    })
+}
+
+fn inference_model_for_target(
+    target: &AuxTarget,
+    main_model_id: &str,
+) -> Option<pb::InferenceRequestedModel> {
+    match target {
+        AuxTarget::Skip => None,
+        AuxTarget::Main => Some(pb::InferenceRequestedModel {
+            model_id: main_model_id.to_owned(),
+            ..Default::default()
+        }),
+        AuxTarget::Byok { model_hash, .. } => Some(pb::InferenceRequestedModel {
+            model_id: model_hash.clone(),
+            ..Default::default()
+        }),
+        AuxTarget::Cursor(slug) => Some(pb::InferenceRequestedModel {
+            model_id: slug.clone(),
+            built_in_model: true,
+            ..Default::default()
+        }),
+    }
+}
+
+fn effective_purpose(
+    raw: i32,
+    run_is_summarize_action: bool,
+) -> pb::RunInferenceInvocationPurpose {
+    use pb::RunInferenceInvocationPurpose::{
+        ContextSummarization, Unspecified,
+    };
+    let purpose = pb::RunInferenceInvocationPurpose::try_from(raw).unwrap_or(Unspecified);
+    if purpose == Unspecified && run_is_summarize_action {
+        return ContextSummarization;
+    }
+    purpose
+}
+
+fn capability_for_purpose(
+    purpose: pb::RunInferenceInvocationPurpose,
+) -> Option<AuxCapability> {
+    use pb::RunInferenceInvocationPurpose::{
+        ContextSummarization, PromptCacheRefill, ThinkingNote, Unspecified,
+    };
+    match purpose {
+        Unspecified => None,
+        ContextSummarization => Some(AuxCapability::Summarization),
+        ThinkingNote => Some(AuxCapability::ThinkingNote),
+        PromptCacheRefill => Some(AuxCapability::PromptCacheRefill),
+    }
+}
+
 fn run_ready(
     request: &pb::RunInferenceRunRequest,
     model: Option<&LocalModel>,
     models: &[ModelConfig],
     model_id: &str,
     official: &[OfficialSlug],
+    aux_ready: AuxRunReadyFields,
 ) -> pb::RunInferenceRunReady {
     let (display_name, model_type) = model
         .map(|model| (model.display_name.clone(), model.model_type))
@@ -633,8 +866,15 @@ fn run_ready(
             subagent_model_config: Some(subagent_model_config(model_id, models, request, official)),
             ..Default::default()
         }),
+        supports_self_summary: aux_ready.supports_self_summary,
+        summarization: aux_ready.summarization,
+        thinking_notes: aux_ready.thinking_notes,
+        prompt_cache_refill: aux_ready.prompt_cache_refill,
         accepts_aborted_finish: true,
         accepts_subagent_model_resolution: true,
+        // `serve` ignores `ClientHeartbeat` appends, so the client may run its
+        // own liveness probe alongside the heartbeats this stream emits.
+        accepts_client_heartbeat: true,
         ..Default::default()
     }
 }
@@ -778,6 +1018,70 @@ fn resolve_subagent_models(
     pb::RunInferenceSubagentModelsResolved {
         resolution_id: resolve.resolution_id,
         models: resolved,
+    }
+}
+
+fn invocation_skip(output: &OutputHub, id: String) {
+    emit(
+        output,
+        pb::run_inference_server_message::Message::InvocationEnd(pb::RunInferenceInvocationEnd {
+            invocation_id: id,
+            ..Default::default()
+        }),
+    );
+}
+
+async fn serve_official_invocation(
+    proxy: CursorProxy,
+    output: Arc<OutputHub>,
+    invocations: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    cancellation: CancellationToken,
+    invocation_id: String,
+    request: pb::InferenceStreamRequest,
+    slug: String,
+    headers: HeaderMap,
+) {
+    let id = invocation_id.clone();
+    let result = official_bridge::stream_official_inference(
+        &proxy,
+        &headers,
+        request,
+        &slug,
+        cancellation,
+    )
+    .await;
+    invocations.lock().remove(&id);
+    match result {
+        Ok(responses) => {
+            for response in responses {
+                emit(
+                    &output,
+                    pb::run_inference_server_message::Message::InvocationResponse(
+                        pb::RunInferenceInvocationResponse {
+                            invocation_id: invocation_id.clone(),
+                            response: Some(response),
+                        },
+                    ),
+                );
+            }
+            invocation_skip(&output, invocation_id);
+        }
+        Err(error) => {
+            emit(
+                &output,
+                pb::run_inference_server_message::Message::InvocationEnd(
+                    pb::RunInferenceInvocationEnd {
+                        invocation_id,
+                        error: Some(pb::RunInferenceInvocationError {
+                            code: error.code,
+                            message: error.message,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                ),
+            );
+        }
     }
 }
 
@@ -1047,6 +1351,15 @@ mod tests {
     use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
 
+    fn empty_aux_ready() -> AuxRunReadyFields {
+        AuxRunReadyFields {
+            summarization: None,
+            thinking_notes: None,
+            prompt_cache_refill: None,
+            supports_self_summary: false,
+        }
+    }
+
     fn byok(hash: &str, model_id: &str, display_name: &str) -> ModelConfig {
         ModelConfig {
             model_hash: hash.into(),
@@ -1202,6 +1515,7 @@ mod tests {
             &models,
             "8c1030decdf858d7",
             &[],
+            empty_aux_ready(),
         );
         assert!(ready.routed_model_display_name.is_none());
         let metadata = ready
@@ -1265,6 +1579,7 @@ mod tests {
             &[],
             "4c3368f26587305a",
             &[],
+            empty_aux_ready(),
         );
         assert!(ready.routed_model_display_name.is_none());
         let config = ready

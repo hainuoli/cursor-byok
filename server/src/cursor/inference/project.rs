@@ -15,6 +15,28 @@ use crate::{
     Error, Result,
 };
 
+/// Overrides the routed model and strips the parent `context` window parameter.
+pub(crate) fn project_with_model(
+    input: &pb::InferenceStreamRequest,
+    model_id: &str,
+    context_window_tokens: Option<u64>,
+    models: &[ModelConfig],
+) -> Result<ModelRequest> {
+    let mut input = input.clone();
+    if let Some(requested) = input.requested_model.as_mut() {
+        requested.model_id = model_id.to_owned();
+        requested
+            .parameters
+            .retain(|parameter| parameter.id != "context");
+    }
+    input.model_id = Some(model_id.to_owned());
+    let mut projected = project(&input, model_id, None, models)?;
+    if projected.model.context_window_tokens.is_none() {
+        projected.model.context_window_tokens = context_window_tokens;
+    }
+    Ok(projected)
+}
+
 pub(crate) fn project(
     input: &pb::InferenceStreamRequest,
     model_id: &str,

@@ -154,6 +154,12 @@ pub fn context_injection_delivered(
     ))
 }
 
+pub fn prompt_suggestion(suggestion: String) -> pb::AgentServerMessage {
+    server_interaction(pb::interaction_update::Message::PromptSuggestion(
+        pb::PromptSuggestionUpdate { suggestion },
+    ))
+}
+
 pub fn user_message_appended(user_message: pb::UserMessage) -> pb::AgentServerMessage {
     server_interaction(pb::interaction_update::Message::UserMessageAppended(
         pb::UserMessageAppendedUpdate {

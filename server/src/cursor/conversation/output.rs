@@ -1,5 +1,6 @@
 //! Projects Run events to live Cursor output and checkpoint steps.
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use prost::Message;
@@ -762,6 +763,32 @@ impl ConversationOutput {
                                     ttft_breakdown: None,
                                     message: Some(pb::agent_server_message::Message::ConversationCheckpointUpdate(checkpoints.settled)),
                                 })?;
+                                if self.context.suggest_next_prompt && !self.context.compacting {
+                                    let handle = self.handle.clone();
+                                    let store = self.store.clone();
+                                    let provider =
+                                        self.registry.dependencies().provider.clone();
+                                    let conversation_id =
+                                        self.context.exec.conversation_id.clone();
+                                    let main_model_id = self.context.main_model_id.clone();
+                                    let auth = self.handle.auth().cloned();
+                                    tokio::spawn(async move {
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_millis(
+                                                crate::cursor::run::SUGGESTION_DEADLINE_MS,
+                                            ),
+                                            crate::cursor::run::emit_prompt_suggestion(
+                                                handle,
+                                                store,
+                                                provider,
+                                                conversation_id,
+                                                main_model_id,
+                                                auth,
+                                            ),
+                                        )
+                                        .await;
+                                    });
+                                }
                                 Ok(RunFinish::TurnCompleted)
                             }
                             RunOutcome::Cancelled => {

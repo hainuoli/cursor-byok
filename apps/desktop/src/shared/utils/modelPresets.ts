@@ -119,6 +119,7 @@ export const modelPresets: ModelPreset[] = [
       openai: { baseUrl: "https://api.minimaxi.com", useFullUrl: false, openaiEndpoint: "/v1/responses", customHeaders: null },
     },
     models: [
+      entry("MiniMax-M4", "MiniMax M4", 1000000, 65536),
       entry("MiniMax-M3", "MiniMax M3", 1000000, 65536),
       entry("MiniMax-M2.7", "MiniMax M2.7", 205000, 32768),
     ],

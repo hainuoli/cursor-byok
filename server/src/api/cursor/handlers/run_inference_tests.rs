@@ -13,7 +13,7 @@ use crate::{
             connect,
             proto::{agent::v1 as agent, aiserver::v1 as ai, inference as pb},
         },
-        services::knowledge::KnowledgeService,
+        services::{knowledge::KnowledgeService, official_catalog::OfficialCatalog},
         transport::TransportRegistry,
     },
     model::{
@@ -642,7 +642,13 @@ fn router(store: crate::store::Store, provider: FakeProvider) -> (tempfile::Temp
     let knowledge = KnowledgeService::with_root(directory.path().join("rules")).unwrap();
     (
         directory,
-        super::router_with_proxy(registry, proxy, knowledge).0,
+        super::router_with_proxy(
+            registry,
+            proxy,
+            knowledge,
+            OfficialCatalog::new(),
+        )
+        .0,
     )
 }
 
@@ -721,7 +727,8 @@ fn router_with_upstream(
     let registry = TransportRegistry::new(store, Arc::new(provider), PromptCompiler::new(assets));
     let proxy = CursorProxy::with_upstream(clients, upstream);
     let knowledge = KnowledgeService::with_root(directory.path().join("rules")).unwrap();
-    let (router, inference) = super::router_with_proxy(registry, proxy, knowledge);
+    let (router, inference) =
+        super::router_with_proxy(registry, proxy, knowledge, OfficialCatalog::new());
     (directory, router, inference)
 }
 

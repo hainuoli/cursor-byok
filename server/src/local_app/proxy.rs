@@ -189,6 +189,9 @@ fn is_local_path(path: &str) -> bool {
             | "/aiserver.v1.AnalyticsService/BootstrapStatsig"
             | "/auth/full_stripe_profile"
             | "/auth/stripe_profile"
+            | "/aiserver.v1.InferenceService/RecordAgentPostTurnLabeling"
+            | "/aiserver.v1.InferenceService/RecordAgentFollowupClassification"
+            | "/aiserver.v1.InferenceService/StartRunInferenceImagePrecaption"
     )
 }
 
@@ -216,6 +219,9 @@ mod tests {
             "/agent.v1.AgentService/UpdateConversationMetadata",
             "/auth/full_stripe_profile",
             "/auth/stripe_profile",
+            "/aiserver.v1.InferenceService/RecordAgentPostTurnLabeling",
+            "/aiserver.v1.InferenceService/RecordAgentFollowupClassification",
+            "/aiserver.v1.InferenceService/StartRunInferenceImagePrecaption",
         ] {
             assert!(is_local_path(path), "{path} must not reach Cursor upstream");
         }

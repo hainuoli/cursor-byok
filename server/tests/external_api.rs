@@ -73,6 +73,7 @@ async fn setup() -> (
         plugins.clone(),
         NetworkClients::new(store.clone()),
         "0.1.0".into(),
+        cursor_server::cursor::services::official_catalog::OfficialCatalog::new(),
     )
     .unwrap();
     let router = byok::router(store.clone(), plugins, shared_provider, None)

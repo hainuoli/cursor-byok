@@ -70,6 +70,14 @@ pub fn encode_message<M: Message>(message: &M) -> Result<Bytes> {
     Ok(output.freeze())
 }
 
+pub fn encode_unary_frame(flags: u8, payload: &[u8]) -> Result<Bytes> {
+    let mut output = BytesMut::with_capacity(5 + payload.len());
+    output.put_u8(flags);
+    output.put_u32(payload.len() as u32);
+    output.extend_from_slice(payload);
+    Ok(output.freeze())
+}
+
 pub fn encode_end_stream() -> Bytes {
     encode_end_stream_payload(b"{}")
 }

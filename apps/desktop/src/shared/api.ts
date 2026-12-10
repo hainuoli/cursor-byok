@@ -165,6 +165,28 @@ export interface CommitSettingsView extends CommitSettings {
   default_prompt: string;
 }
 
+export type AuxPolicyKind = "none" | "current" | "byok" | "cursor";
+
+export interface AuxSelection {
+  kind: AuxPolicyKind;
+  model_id: string;
+}
+
+export interface AuxInferenceSettings {
+  unified: AuxSelection;
+  summarization: AuxSelection | null;
+  thinking_notes: AuxSelection | null;
+  prompt_cache_refill: AuxSelection | null;
+  prompt_suggestion: AuxSelection | null;
+  intercept_local_telemetry: boolean;
+}
+
+export interface AuxSettingsView {
+  settings: AuxInferenceSettings;
+  official_models: string[];
+  supports_cursor: boolean;
+}
+
 export interface TokenPricingSettings {
   input_per_million: number;
   output_per_million: number;
@@ -577,4 +599,6 @@ export const api = {
   setCommitSettings: (settings: CommitSettings) => request<CommitSettingsView>("/settings/commit", { method: "PUT", body: JSON.stringify(settings) }),
   pricingSettings: () => request<TokenPricingSettings>("/settings/pricing"),
   setPricingSettings: (settings: TokenPricingSettings) => request<TokenPricingSettings>("/settings/pricing", { method: "PUT", body: JSON.stringify(settings) }),
+  auxSettings: () => request<AuxSettingsView>("/settings/aux"),
+  setAuxSettings: (settings: AuxInferenceSettings) => request<AuxSettingsView>("/settings/aux", { method: "PUT", body: JSON.stringify(settings) }),
 };

@@ -123,8 +123,8 @@ fn client_message_type(message: &agent::agent_client_message::Message) -> &'stat
         Message::KvClientMessage(_) => "kv_client_message",
         Message::ConversationAction(_) => "conversation_action",
         Message::InteractionResponse(_) => "interaction_response",
-        Message::ClientHeartbeat(_) => "client_heartbeat",
-        Message::PrewarmRequest(_) => "prewarm_request",
+        Message::ClientHeartbeat(_) => "client_heartbeat", // TODO(aux-rpc): 暂不做 — 留待其他 worktree
+        Message::PrewarmRequest(_) => "prewarm_request", // TODO(aux-rpc): 含 suggest_next_prompt，留待其他 worktree
     }
 }
 

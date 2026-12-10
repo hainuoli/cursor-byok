@@ -39,20 +39,21 @@ use crate::{
 pub fn router(
     registry: TransportRegistry,
     clients: crate::network::NetworkClients,
+    official_catalog: OfficialCatalog,
 ) -> Result<Router> {
     let proxy = CursorProxy::cursor(clients);
     let knowledge = knowledge::KnowledgeService::managed()?;
-    Ok(router_with_proxy(registry, proxy, knowledge).0)
+    Ok(router_with_proxy(registry, proxy, knowledge, official_catalog).0)
 }
 
 fn router_with_proxy(
     registry: TransportRegistry,
     proxy: CursorProxy,
     knowledge_service: knowledge::KnowledgeService,
+    official_catalog: OfficialCatalog,
 ) -> (Router, Arc<InferenceService>) {
     let web_cache = registry.web_cache().router();
     let free_entitlements = FreeEntitlementCache::default();
-    let official_catalog = OfficialCatalog::new();
     let inference_service =
         InferenceService::new(registry.clone(), official_catalog.clone(), proxy.clone());
     let router = Router::new()
@@ -78,6 +79,18 @@ fn router_with_proxy(
         .route(
             "/agent.v1.AgentService/UpdateConversationMetadata",
             post(compatibility::update_conversation_metadata),
+        )
+        .route(
+            "/aiserver.v1.InferenceService/RecordAgentPostTurnLabeling",
+            post(compatibility::record_agent_post_turn_labeling),
+        )
+        .route(
+            "/aiserver.v1.InferenceService/RecordAgentFollowupClassification",
+            post(compatibility::record_agent_followup_classification),
+        )
+        .route(
+            "/aiserver.v1.InferenceService/StartRunInferenceImagePrecaption",
+            post(compatibility::start_image_precaption),
         )
         .route(
             "/aiserver.v1.AiService/GetServerConfig",
@@ -255,6 +268,10 @@ async fn run_sse_handler(
     );
     match route {
         crate::cursor::transport::TransportRoute::Local => {
+            let handle = registry.get_or_create(&request_id).await?;
+            handle.set_auth(crate::cursor::inference::capture_bridge_headers(
+                &parts.headers,
+            ));
             run_sse::stream(&registry, &request_id).await
         }
         crate::cursor::transport::TransportRoute::Upstream(generation) => {
@@ -303,47 +320,37 @@ async fn run_inference_sse_handler(
             let upstream = proxy::forward(Extension(proxy.clone()), request).await?;
             let status = upstream.status();
             let headers = upstream.headers().clone();
-            let mut rewrite =
-                UpstreamRewrite::new(byok, inference_service.catalog().clone(), token);
-            let stream = async_stream::stream! {
-                let mut upstream = upstream.into_body().into_data_stream();
-                while let Some(chunk) = upstream.next().await {
-                    match chunk {
-                        Ok(bytes) => {
-                            match rewrite.ingest(bytes.clone()) {
-                                Ok(frames) => {
-                                    for frame in frames {
-                                        yield Ok::<Bytes, std::convert::Infallible>(frame);
-                                    }
-                                }
-                                Err(error) => {
-                                    tracing::warn!(%error, "upstream RunInference rewrite failed");
-                                    yield Ok(bytes);
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            tracing::warn!(?error, "upstream RunInference stream ended with error");
-                            return;
-                        }
-                    }
-                }
+            let stream = if status.is_success() {
+                let rewrite =
+                    UpstreamRewrite::new(byok, inference_service.catalog().clone(), token);
+                Body::from_stream(keepalive::upstream_inference_stream(
+                    upstream.into_body().into_data_stream(),
+                    rewrite,
+                    keepalive::RUN_INFERENCE_HEARTBEAT_IDLE,
+                ))
+            } else {
+                // A non-success body is an HTTP error payload, not a Connect
+                // frame stream: forward it verbatim with no rewriting, no
+                // heartbeats, and no synthetic END_STREAM.
+                Body::from_stream(upstream.into_body().into_data_stream())
             };
-            let mut response = Response::new(Body::from_stream(stream));
+            let mut response = Response::new(stream);
             *response.status_mut() = status;
             *response.headers_mut() = headers;
             Ok(response)
         }
         InferenceRoute::Local(run) => {
-            let (mut receiver, subscription) = inference_service.subscribe(request_id, &run);
+            let (receiver, subscription) = inference_service.subscribe(request_id, &run);
             let stream = async_stream::stream! {
+                // The subscription owns the run lifetime, so it must outlive the
+                // keep-alive stream it wraps.
                 let _subscription = subscription;
-                while let Some(frame) = receiver.recv().await {
-                    let complete = frame.first().is_some_and(|flag| flag & connect::END_STREAM_FLAG != 0);
-                    yield Ok::<Bytes, std::convert::Infallible>(frame);
-                    if complete {
-                        return;
-                    }
+                let mut body = Box::pin(keepalive::local_inference_stream(
+                    receiver,
+                    keepalive::RUN_INFERENCE_HEARTBEAT_IDLE,
+                ));
+                while let Some(frame) = body.next().await {
+                    yield frame;
                 }
             };
             let mut response = Response::new(Body::from_stream(stream));
@@ -786,6 +793,8 @@ fn trace_outcome(
 #[cfg(test)]
 #[path = "handlers/run_inference_tests.rs"]
 mod run_inference_tests;
+
+mod keepalive;
 
 async fn buffered(request: Request<Body>) -> Result<(axum::http::request::Parts, Bytes)> {
     let (parts, body) = request.into_parts();

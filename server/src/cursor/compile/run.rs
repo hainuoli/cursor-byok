@@ -45,6 +45,8 @@ pub struct CursorRunContext {
     pub checkpoint_prompt: PromptSpec,
     pub compacting: bool,
     pub background_completion: bool,
+    pub suggest_next_prompt: bool,
+    pub main_model_id: String,
 }
 
 pub(crate) struct PrepareDependencies<'a> {
@@ -335,11 +337,12 @@ pub(crate) async fn prepare(
         };
         RunAction::Resume { pending_tool_round }
     };
+    let main_model_id = model.model_id.clone();
     let exec = exec_context(
         request,
         &request_context,
         &conversation_id,
-        &model.model_id,
+        &main_model_id,
         subagents_disabled,
         &subagent_model_overrides,
         byok_models,
@@ -368,6 +371,8 @@ pub(crate) async fn prepare(
             checkpoint_prompt,
             compacting,
             background_completion,
+            suggest_next_prompt: request.suggest_next_prompt.unwrap_or(false),
+            main_model_id,
         },
     ))
 }

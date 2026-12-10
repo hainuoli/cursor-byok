@@ -278,6 +278,9 @@ pub async fn available_models(
         .iter()
         .map(|model| model.model_hash.clone())
         .collect::<std::collections::HashSet<_>>();
+    let (parts, body) = request.into_parts();
+    catalog.capture_last_auth(&parts.headers);
+    let request = Request::from_parts(parts, Body::from(body));
     match proxy::forward_buffered(&proxy, request).await {
         Ok(upstream) => {
             if upstream.status.is_success() {
