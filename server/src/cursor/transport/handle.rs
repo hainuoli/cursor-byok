@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use axum::http::HeaderMap;
 use bytes::Bytes;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -29,6 +30,7 @@ pub struct TransportHandle {
     output: Arc<OutputHub>,
     conversation_id: Arc<OnceLock<String>>,
     parent: Arc<OnceLock<TransportParent>>,
+    auth: Arc<OnceLock<HeaderMap>>,
     trace: CursorTraceRecorder,
     lifecycle: TransportLifecycle,
     disconnect: CancellationToken,
@@ -47,10 +49,19 @@ impl TransportHandle {
             output,
             conversation_id: Arc::new(OnceLock::new()),
             parent: Arc::new(OnceLock::new()),
+            auth: Arc::new(OnceLock::new()),
             trace,
             lifecycle: TransportLifecycle::new(),
             disconnect: CancellationToken::new(),
         }
+    }
+
+    pub fn set_auth(&self, headers: HeaderMap) {
+        let _ = self.auth.set(headers);
+    }
+
+    pub fn auth(&self) -> Option<&HeaderMap> {
+        self.auth.get()
     }
 
     pub fn request_id(&self) -> &str {

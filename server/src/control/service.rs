@@ -1,6 +1,6 @@
 //! Implements control API routing and shared state.
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -18,6 +18,7 @@ use super::ads::{
 };
 
 use crate::{
+    cursor::services::official_catalog::OfficialCatalog,
     local_app::CursorHarness,
     model::{
         ContentPart, CursorRunTraceArtifact, CursorRunTraceSummary, LlmCallRequest,
@@ -28,8 +29,9 @@ use crate::{
     plugin::{PluginDescriptor, PluginRegistry, PluginRuntime, PluginRuntimeStatus},
     provider::{is_valid_response_event, ModelEvent, Provider},
     store::{
-        CommitSettings, DesktopSettings, ExternalApiSettings, PortSettings, ProxySettings,
-        ProxySettingsInput, StatisticsStorage, Store, TabSettings, TokenPricingSettings,
+        AuxInferenceSettings, CommitSettings, DesktopSettings, ExternalApiSettings, PortSettings,
+        ProxySettings, ProxySettingsInput, StatisticsStorage, Store, TabSettings,
+        TokenPricingSettings,
     },
     Error, Result,
 };
@@ -44,6 +46,7 @@ pub struct ControlService {
     clients: crate::network::NetworkClients,
     app_version: String,
     model_tests: Arc<Mutex<BTreeMap<String, CancellationToken>>>,
+    catalog: OfficialCatalog,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -155,6 +158,7 @@ impl ControlService {
         plugins: PluginRegistry,
         clients: crate::network::NetworkClients,
         app_version: String,
+        catalog: OfficialCatalog,
     ) -> Result<Self> {
         Ok(Self {
             cursor_harness: CursorHarness::new(store.clone())?,
@@ -165,6 +169,7 @@ impl ControlService {
             clients,
             app_version,
             model_tests: Arc::new(Mutex::new(BTreeMap::new())),
+            catalog,
         })
     }
 
@@ -786,6 +791,101 @@ impl ControlService {
     ) -> Result<TokenPricingSettings> {
         self.store.set_pricing_settings(settings).await
     }
+
+    pub async fn aux_settings(&self) -> Result<AuxInferenceSettings> {
+        self.store.aux_settings().await
+    }
+
+    pub async fn set_aux_settings(
+        &self,
+        settings: AuxInferenceSettings,
+    ) -> Result<AuxInferenceSettings> {
+        self.validate_aux_cursor_selections(&settings).await?;
+        self.store.set_aux_settings(settings).await
+    }
+
+    pub async fn aux_settings_view(&self) -> Result<super::settings::AuxSettingsView> {
+        let settings = self.aux_settings().await?;
+        let catalog_state = self.aux_official_catalog_state().await?;
+        Ok(super::settings::AuxSettingsView {
+            settings,
+            official_models: catalog_state.official_models,
+            supports_cursor: catalog_state.supports_cursor,
+        })
+    }
+
+    async fn aux_official_catalog_state(&self) -> Result<AuxOfficialCatalogState> {
+        let byok_hashes = self.aux_byok_model_hashes().await?;
+        let Some(headers) = self.catalog.last_auth_headers() else {
+            return Ok(AuxOfficialCatalogState::default());
+        };
+        if crate::local_app::request_uses_local_cursor_token(&headers) {
+            return Ok(AuxOfficialCatalogState::default());
+        }
+        let token = OfficialCatalog::token_key(&headers);
+        let official_models = self
+            .catalog
+            .get(token)
+            .into_iter()
+            .map(|model| model.slug.to_string())
+            .collect();
+        Ok(AuxOfficialCatalogState {
+            supports_cursor: true,
+            official_models,
+            token,
+            byok_hashes,
+        })
+    }
+
+    async fn aux_byok_model_hashes(&self) -> Result<HashSet<String>> {
+        Ok(self
+            .models()
+            .await?
+            .into_iter()
+            .map(|model| model.model_hash)
+            .collect())
+    }
+
+    async fn validate_aux_cursor_selections(&self, settings: &AuxInferenceSettings) -> Result<()> {
+        let catalog_state = self.aux_official_catalog_state().await?;
+        for selection in [
+            Some(&settings.unified),
+            settings.summarization.as_ref(),
+            settings.thinking_notes.as_ref(),
+            settings.prompt_cache_refill.as_ref(),
+            settings.prompt_suggestion.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if selection.kind != crate::store::AuxPolicyKind::Cursor {
+                continue;
+            }
+            if !catalog_state.supports_cursor {
+                return Err(Error::Config(
+                    "aux Cursor policy requires an official Cursor login".into(),
+                ));
+            }
+            if !self
+                .catalog
+                .is_official_slug(catalog_state.token, &selection.model_id)
+            {
+                return Err(Error::Config(format!(
+                    "aux Cursor model {} is not available for the current official account",
+                    selection.model_id
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct AuxOfficialCatalogState {
+    supports_cursor: bool,
+    official_models: Vec<String>,
+    token: crate::cursor::services::official_catalog::TokenKey,
+    byok_hashes: HashSet<String>,
 }
 
 fn call_route(run_id: &str) -> &'static str {

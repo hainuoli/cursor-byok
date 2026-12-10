@@ -37,6 +37,20 @@ pub mod aiserver {
         /// Commit message generation request. Only the fields the local
         /// generator consumes are decoded; credentials and heavyweight context
         /// fields are intentionally left to prost's unknown-field skipping.
+        /// Telemetry labeling request; only `model_name` is decoded for intercept rules.
+        #[derive(Clone, PartialEq, ::prost::Message)]
+        pub struct AgentPostTurnLabelingRequest {
+            #[prost(string, tag = "5")]
+            pub model_name: String,
+        }
+
+        /// Follow-up classification request; only `model_name` is decoded for intercept rules.
+        #[derive(Clone, PartialEq, ::prost::Message)]
+        pub struct AgentFollowupCategorizationRequest {
+            #[prost(string, tag = "6")]
+            pub model_name: String,
+        }
+
         #[derive(Clone, PartialEq, ::prost::Message)]
         pub struct WriteGitCommitMessageRequest {
             #[prost(string, repeated, tag = "1")]

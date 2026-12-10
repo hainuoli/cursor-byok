@@ -47,16 +47,57 @@ struct Bucket {
     fetched_at: Instant,
 }
 
+#[derive(Clone, Debug)]
+struct LastAuth {
+    authorization: HeaderValue,
+    cookie: Option<HeaderValue>,
+    connect_protocol_version: Option<HeaderValue>,
+}
+
 #[derive(Clone)]
 pub struct OfficialCatalog {
     buckets: Arc<Mutex<HashMap<TokenKey, Bucket>>>,
+    last_auth: Arc<Mutex<Option<LastAuth>>>,
 }
 
 impl OfficialCatalog {
     pub fn new() -> Self {
         Self {
             buckets: Arc::new(Mutex::new(HashMap::new())),
+            last_auth: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn capture_last_auth(&self, headers: &HeaderMap) {
+        let Some(authorization) = headers.get(header::AUTHORIZATION).cloned() else {
+            return;
+        };
+        if authorization.as_bytes().is_empty() {
+            return;
+        }
+        static CONNECT_PROTOCOL_VERSION: axum::http::HeaderName =
+            axum::http::HeaderName::from_static("connect-protocol-version");
+        *self.last_auth.lock() = Some(LastAuth {
+            authorization,
+            cookie: headers.get(header::COOKIE).cloned(),
+            connect_protocol_version: headers.get(&CONNECT_PROTOCOL_VERSION).cloned(),
+        });
+    }
+
+    pub fn last_auth_headers(&self) -> Option<HeaderMap> {
+        let guard = self.last_auth.lock();
+        let auth = guard.as_ref()?;
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, auth.authorization.clone());
+        if let Some(cookie) = &auth.cookie {
+            headers.insert(header::COOKIE, cookie.clone());
+        }
+        if let Some(version) = &auth.connect_protocol_version {
+            static CONNECT_PROTOCOL_VERSION: axum::http::HeaderName =
+                axum::http::HeaderName::from_static("connect-protocol-version");
+            headers.insert(CONNECT_PROTOCOL_VERSION.clone(), version.clone());
+        }
+        Some(headers)
     }
 
     pub fn token_key(headers: &HeaderMap) -> TokenKey {
@@ -193,6 +234,22 @@ pub fn token_key_bytes(authorization: &[u8]) -> TokenKey {
     let mut key = [0u8; 32];
     key.copy_from_slice(&digest);
     key
+}
+
+pub fn parse_connect_end_stream_error(payload: &[u8]) -> Option<(String, String)> {
+    let value = serde_json::from_slice::<serde_json::Value>(payload).ok()?;
+    let error = value.get("error")?;
+    let code = error
+        .get("code")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let message = error
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    Some((code, message))
 }
 
 #[derive(Clone, PartialEq, Message)]

@@ -67,6 +67,14 @@ impl CursorProxy {
     async fn client(&self) -> Result<reqwest::Client> {
         self.clients.cursor_client().await
     }
+
+    pub(crate) async fn http_client(&self) -> Result<reqwest::Client> {
+        self.client().await
+    }
+
+    pub(crate) fn upstream_base(&self) -> &str {
+        &self.upstream
+    }
 }
 
 pub async fn forward(

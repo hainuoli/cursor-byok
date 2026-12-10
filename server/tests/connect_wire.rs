@@ -109,7 +109,12 @@ async fn bidi_append_accepts_the_binary_and_hex_forms_from_cursor() {
         Arc::new(fake_provider::FakeProvider::default()),
         PromptCompiler::new(assets),
     );
-    let router = cursor::router(registry.clone(), clients).unwrap();
+    let router = cursor::router(
+        registry.clone(),
+        clients,
+        cursor_server::cursor::services::official_catalog::OfficialCatalog::new(),
+    )
+    .unwrap();
     let heartbeat = pb::AgentClientMessage {
         message: Some(pb::agent_client_message::Message::ClientHeartbeat(
             pb::ClientHeartbeat {},
@@ -187,8 +192,12 @@ async fn bidi_append_gzip_body_is_decompressed_before_protobuf_decode() {
     encoder.write_all(&wire).unwrap();
     let compressed = encoder.finish().unwrap();
 
-    let response = cursor::router(registry, clients)
-        .unwrap()
+    let response = cursor::router(
+        registry,
+        clients,
+        cursor_server::cursor::services::official_catalog::OfficialCatalog::new(),
+    )
+    .unwrap()
         .oneshot(
             Request::post("/aiserver.v1.BidiService/BidiAppend")
                 .header(header::CONTENT_TYPE, "application/proto")
@@ -231,7 +240,12 @@ async fn binary_first_append_routes_a_run_and_streams_protobuf_until_completion(
         Arc::new(provider.clone()),
         PromptCompiler::new(assets),
     );
-    let router = cursor::router(registry.clone(), clients).unwrap();
+    let router = cursor::router(
+        registry.clone(),
+        clients,
+        cursor_server::cursor::services::official_catalog::OfficialCatalog::new(),
+    )
+    .unwrap();
     let request_id = "binary-first-append";
     let message = pb::AgentClientMessage {
         message: Some(pb::agent_client_message::Message::RunRequest(

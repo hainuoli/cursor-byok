@@ -5,6 +5,8 @@ use crate::Result;
 
 use super::{now_ms, Store};
 
+use crate::{model::ModelConfig, plugin::ADAPTER_ID_PREFIX};
+
 const PORT_SETTINGS_KEY: &str = "network_ports";
 const PROXY_SETTINGS_KEY: &str = "outbound_proxy";
 const TAB_SETTINGS_KEY: &str = "cursor_tab";
@@ -14,6 +16,7 @@ const COMMIT_SETTINGS_KEY: &str = "commit_settings";
 const CURSOR_TAKEOVER_ENABLED_KEY: &str = "cursor_takeover_enabled";
 const PRICING_SETTINGS_KEY: &str = "token_pricing";
 const EXTERNAL_API_SETTINGS_KEY: &str = "external_api";
+const AUX_SETTINGS_KEY: &str = "aux_inference";
 
 /// Embedded default system prompts for commit message generation.
 pub const DEFAULT_COMMIT_PROMPT_ZH_CN: &str = include_str!("../../prompt/cursor/commit/zh-CN.md");
@@ -158,6 +161,88 @@ pub struct CommitSettings {
     pub prompt: String,
     #[serde(default)]
     pub prompt_locale: CommitPromptLocale,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuxPolicyKind {
+    #[serde(rename = "none")]
+    None_,
+    Current,
+    Byok,
+    Cursor,
+}
+
+/// Per-capability routing: `model_id` is a BYOK `model_hash` / `plugin:…` or an official slug.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct AuxSelection {
+    #[serde(default = "default_aux_policy_kind")]
+    pub kind: AuxPolicyKind,
+    #[serde(default)]
+    pub model_id: String,
+}
+
+fn default_aux_policy_kind() -> AuxPolicyKind {
+    AuxPolicyKind::Current
+}
+
+impl Default for AuxSelection {
+    fn default() -> Self {
+        Self {
+            kind: AuxPolicyKind::Current,
+            model_id: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct AuxInferenceSettings {
+    #[serde(default)]
+    pub unified: AuxSelection,
+    #[serde(default)]
+    pub summarization: Option<AuxSelection>,
+    #[serde(default)]
+    pub thinking_notes: Option<AuxSelection>,
+    #[serde(default)]
+    pub prompt_cache_refill: Option<AuxSelection>,
+    #[serde(default)]
+    pub prompt_suggestion: Option<AuxSelection>,
+    #[serde(default = "default_true")]
+    pub intercept_local_telemetry: bool,
+}
+
+impl Default for AuxInferenceSettings {
+    fn default() -> Self {
+        Self {
+            unified: AuxSelection::default(),
+            summarization: None,
+            thinking_notes: None,
+            prompt_cache_refill: Some(AuxSelection {
+                kind: AuxPolicyKind::None_,
+                model_id: String::new(),
+            }),
+            prompt_suggestion: None,
+            intercept_local_telemetry: true,
+        }
+    }
+}
+
+impl AuxInferenceSettings {
+    pub fn effective_summarization(&self) -> &AuxSelection {
+        self.summarization.as_ref().unwrap_or(&self.unified)
+    }
+
+    pub fn effective_thinking_notes(&self) -> &AuxSelection {
+        self.thinking_notes.as_ref().unwrap_or(&self.unified)
+    }
+
+    pub fn effective_prompt_cache_refill(&self) -> &AuxSelection {
+        self.prompt_cache_refill.as_ref().unwrap_or(&self.unified)
+    }
+
+    pub fn effective_prompt_suggestion(&self) -> &AuxSelection {
+        self.prompt_suggestion.as_ref().unwrap_or(&self.unified)
+    }
 }
 
 impl CommitSettings {
@@ -530,12 +615,117 @@ impl Store {
         .await?;
         Ok(settings)
     }
+
+    pub async fn aux_settings(&self) -> Result<AuxInferenceSettings> {
+        let value = sqlx::query_scalar::<_, String>(
+            "SELECT value_json FROM service_settings WHERE setting_key = ?",
+        )
+        .bind(AUX_SETTINGS_KEY)
+        .fetch_optional(&self.pool)
+        .await?;
+        value
+            .map(|value| serde_json::from_str(&value).map_err(Into::into))
+            .unwrap_or_else(|| Ok(AuxInferenceSettings::default()))
+    }
+
+    pub async fn set_aux_settings(
+        &self,
+        mut settings: AuxInferenceSettings,
+    ) -> Result<AuxInferenceSettings> {
+        settings.unified = normalize_aux_selection(&self, settings.unified).await?;
+        settings.summarization = match settings.summarization {
+            Some(selection) => {
+                let normalized = normalize_aux_selection(&self, selection).await?;
+                Some(if normalized.kind == AuxPolicyKind::None_ {
+                    AuxSelection {
+                        kind: AuxPolicyKind::Current,
+                        model_id: String::new(),
+                    }
+                } else {
+                    normalized
+                })
+            }
+            None => None,
+        };
+        settings.thinking_notes = match settings.thinking_notes {
+            Some(selection) => Some(normalize_aux_selection(&self, selection).await?),
+            None => None,
+        };
+        settings.prompt_cache_refill = match settings.prompt_cache_refill {
+            Some(selection) => Some(normalize_aux_selection(&self, selection).await?),
+            None => None,
+        };
+        settings.prompt_suggestion = match settings.prompt_suggestion {
+            Some(selection) => Some(normalize_aux_selection(&self, selection).await?),
+            None => None,
+        };
+        let value_json = serde_json::to_string(&settings)?;
+        let _write = self.writes.lock().await;
+        sqlx::query(
+            "INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
+        )
+        .bind(AUX_SETTINGS_KEY)
+        .bind(value_json)
+        .bind(now_ms())
+        .execute(&self.pool)
+        .await?;
+        Ok(settings)
+    }
+}
+
+async fn normalize_aux_selection(store: &Store, mut selection: AuxSelection) -> Result<AuxSelection> {
+    selection.model_id = selection.model_id.trim().to_owned();
+    match selection.kind {
+        AuxPolicyKind::None_ | AuxPolicyKind::Current => {
+            selection.model_id.clear();
+        }
+        AuxPolicyKind::Byok => {
+            if selection.model_id.is_empty() {
+                return Err(crate::Error::Config(
+                    "aux BYOK policy requires a configured model id".into(),
+                ));
+            }
+            if selection.model_id.starts_with(ADAPTER_ID_PREFIX) {
+                return Ok(selection);
+            }
+            if store.model(&selection.model_id).await?.is_none() {
+                return Err(crate::Error::Config(format!(
+                    "aux BYOK model {} is not configured",
+                    selection.model_id
+                )));
+            }
+        }
+        AuxPolicyKind::Cursor => {
+            if selection.model_id.is_empty() {
+                return Err(crate::Error::Config(
+                    "aux Cursor policy requires an official model slug".into(),
+                ));
+            }
+        }
+    }
+    Ok(selection)
+}
+
+pub(crate) fn matches_local_model_name(name: &str, models: &[ModelConfig]) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    if name.starts_with(ADAPTER_ID_PREFIX) {
+        return true;
+    }
+    if models.iter().any(|model| model.model_hash == name) {
+        return true;
+    }
+    models
+        .iter()
+        .any(|model| model.display_name.eq_ignore_ascii_case(name))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        read_proxy_settings, CommitPromptLocale, CommitSettings, ExternalApiSettings, ProxyMode,
+        read_proxy_settings, AuxInferenceSettings, AuxPolicyKind, AuxSelection,
+        CommitPromptLocale, CommitSettings, ExternalApiSettings, ProxyMode,
         ProxySettingsInput, ProxySettingsSecret, Store, TokenPricingSettings,
         DEFAULT_COMMIT_PROMPT_EN_US, DEFAULT_COMMIT_PROMPT_ZH_CN, PROXY_SETTINGS_KEY,
     };
@@ -671,6 +861,75 @@ mod tests {
         assert_eq!(saved, custom);
 
         assert_eq!(store.pricing_settings().await.unwrap(), custom);
+    }
+
+    #[tokio::test]
+    async fn aux_settings_roundtrip_and_inherit() {
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", directory.path().join("test.db").display());
+        let store = Store::connect(&url).await.unwrap();
+
+        let defaults = store.aux_settings().await.unwrap();
+        assert_eq!(defaults.unified.kind, AuxPolicyKind::Current);
+        assert_eq!(
+            defaults.prompt_cache_refill.as_ref().map(|s| s.kind),
+            Some(AuxPolicyKind::None_)
+        );
+        assert_eq!(
+            defaults.effective_summarization().kind,
+            AuxPolicyKind::Current
+        );
+
+        let custom = AuxInferenceSettings {
+            unified: AuxSelection {
+                kind: AuxPolicyKind::Byok,
+                model_id: "plugin:test/p/x".into(),
+            },
+            summarization: None,
+            ..AuxInferenceSettings::default()
+        };
+        let saved = store.set_aux_settings(custom).await.unwrap();
+        assert_eq!(saved.effective_summarization().model_id, "plugin:test/p/x");
+    }
+
+    #[tokio::test]
+    async fn aux_settings_normalizes_summarization_none_to_current() {
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", directory.path().join("test.db").display());
+        let store = Store::connect(&url).await.unwrap();
+
+        let saved = store
+            .set_aux_settings(AuxInferenceSettings {
+                summarization: Some(AuxSelection {
+                    kind: AuxPolicyKind::None_,
+                    model_id: String::new(),
+                }),
+                ..AuxInferenceSettings::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            saved.summarization.as_ref().map(|s| s.kind),
+            Some(AuxPolicyKind::Current)
+        );
+    }
+
+    #[tokio::test]
+    async fn aux_settings_rejects_unknown_byok_model() {
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", directory.path().join("test.db").display());
+        let store = Store::connect(&url).await.unwrap();
+
+        assert!(store
+            .set_aux_settings(AuxInferenceSettings {
+                unified: AuxSelection {
+                    kind: AuxPolicyKind::Byok,
+                    model_id: "missing-hash".into(),
+                },
+                ..AuxInferenceSettings::default()
+            })
+            .await
+            .is_err());
     }
 
     #[tokio::test]

@@ -20,6 +20,12 @@ Bring your own model APIs to Cursor.
 
 cursor-byok is an open-source local model gateway for Cursor. Connect your own OpenAI- and Anthropic-compatible APIs while keeping Agent capabilities such as tool calling, Skills, MCP, and multi-turn conversations.
 
+## Capability boundaries
+
+- **Image precaption** (`StartRunInferenceImagePrecaption`) always returns `SKIPPED` locally. Multimodal images are still sent to your configured vision-capable models as raw image parts; no server-side precaption cache is maintained.
+- **Prompt cache refill** (`PROMPT_CACHE_REFILL` auxiliary inference) defaults to disabled in settings to avoid pointless upstream traffic on BYOK providers.
+- **Follow-up prompt suggestions** are not available on the `RunInference` path (only on legacy `RunSSE`).
+
 ## Features
 
 - **Your own models:** Configure API endpoints, keys, model IDs, and request parameters.

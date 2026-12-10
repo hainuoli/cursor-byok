@@ -20,6 +20,12 @@
 
 cursor-byok 是一个开源的本地 Cursor 模型网关。连接你自己的 OpenAI、Anthropic 兼容 API，继续使用工具调用、Skills、MCP 和多轮对话等 Agent 能力。
 
+## 能力边界
+
+- **图片预描述**（`StartRunInferenceImagePrecaption`）在本地恒返回 `SKIPPED`。多模态图片仍以原图形式传给所选的视觉模型，不做服务端预描述缓存。
+- **提示词缓存保活**（辅助推理中的 `PROMPT_CACHE_REFILL`）在设置中默认关闭，避免对 BYOK 上游发送无意义的保活请求。
+- **追问建议**在 `RunInference` 新路径上不可用（仅老路径 `RunSSE` 支持）。
+
 ## 主要功能
 
 - **自定义模型**：配置 API 地址、密钥、模型 ID 和请求参数。
