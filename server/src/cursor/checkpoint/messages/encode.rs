@@ -120,7 +120,10 @@ pub(super) fn wire_message(
         "role".into(),
         Value::String(role_name(&message.role).into()),
     );
-    root.insert("content".into(), wire_content(&message.content, model)?);
+    root.insert(
+        "content".into(),
+        wire_content(&message.role, &message.content, model)?,
+    );
     root.insert("id".into(), Value::String(wire_message_id(message)));
     if let ProjectedContent::Assistant { calls, .. } = &message.content {
         let mut cursor = Map::new();
@@ -193,7 +196,12 @@ fn wire_message_id(message: &ProjectedMessage) -> String {
     }
 }
 
-fn wire_content(content: &ProjectedContent, model: &str) -> Result<Value> {
+fn wire_content(role: &Role, content: &ProjectedContent, model: &str) -> Result<Value> {
+    if *role == Role::System {
+        if let ProjectedContent::Parts(parts) = content {
+            return Ok(Value::String(text_parts(parts)));
+        }
+    }
     Ok(match content {
         ProjectedContent::Parts(parts) => Value::Array(
             parts
@@ -262,6 +270,16 @@ fn encode_replay_state(replay_state: &crate::model::ProviderReplayState) -> Resu
         "{REPLAY_ENVELOPE_PREFIX}{}",
         STANDARD.encode(serde_json::to_vec(replay_state)?)
     ))
+}
+
+fn text_parts(parts: &[ContentPart]) -> String {
+    let mut text = String::new();
+    for part in parts {
+        if let ContentPart::Text { text: chunk } = part {
+            text.push_str(chunk);
+        }
+    }
+    text
 }
 
 fn role_name(role: &Role) -> &'static str {
